@@ -15,6 +15,32 @@ function authorized(req: NextRequest): boolean {
          req.headers.get('x-cron-secret') === secret
 }
 
+// PostgREST caps a response at 1000 rows and puts .in() filters in the URL, so
+// both reads below must be paged/chunked — an unchunked .in() over every session
+// overflowed the request-header limit (400 "Request Header Or Cookie Too Large")
+// on every run from at least 2026-11-18.
+const PAGE = 1000
+const IN_CHUNK = 100
+
+function chunks<T>(arr: T[], size = IN_CHUNK): T[][] {
+  const out: T[][] = []
+  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size))
+  return out
+}
+
+async function selectIn<T>(
+  build: (ids: string[]) => PromiseLike<{ data: T[] | null; error: any }>,
+  ids: string[],
+): Promise<{ data: T[]; error: any }> {
+  const data: T[] = []
+  for (const part of chunks(ids)) {
+    const { data: rows, error } = await build(part)
+    if (error) return { data, error }
+    data.push(...(rows ?? []))
+  }
+  return { data, error: null }
+}
+
 export async function GET(request: NextRequest) {
   if (!authorized(request)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
@@ -36,9 +62,18 @@ export async function GET(request: NextRequest) {
     // those that have hit 'complete'. Remaining sessions are "abandoned" —
     // but only once their newest event is over an hour old, so someone
     // mid-signup when the cron fires isn't flagged.
-    const { data: allSessions, error: sessionError } = await supabase
-      .from('signup_events')
-      .select('session_id, created_at')
+    const allSessions: { session_id: string; created_at: string }[] = []
+    let sessionError: any = null
+    for (let from = 0; ; from += PAGE) {
+      const { data, error } = await supabase
+        .from('signup_events')
+        .select('session_id, created_at')
+        .order('created_at', { ascending: true })
+        .range(from, from + PAGE - 1)
+      if (error) { sessionError = error; break }
+      allSessions.push(...(data ?? []))
+      if (!data || data.length < PAGE) break
+    }
 
     if (sessionError) {
       console.error('[recover-abandoned] session fetch error:', sessionError)
@@ -47,7 +82,7 @@ export async function GET(request: NextRequest) {
 
     const cutoff = Date.now() - 60 * 60 * 1000
     const latestBySession = new Map<string, number>()
-    for (const row of allSessions ?? []) {
+    for (const row of allSessions) {
       const ts = new Date(row.created_at).getTime()
       if (ts > (latestBySession.get(row.session_id) ?? 0)) {
         latestBySession.set(row.session_id, ts)
@@ -63,18 +98,17 @@ export async function GET(request: NextRequest) {
     }
 
     // Find which of these sessions reached 'complete'
-    const { data: completed, error: completedError } = await supabase
-      .from('signup_events')
-      .select('session_id')
-      .eq('step', 'complete')
-      .in('session_id', Array.from(sessionSet))
+    const { data: completed, error: completedError } = await selectIn<{ session_id: string }>(
+      (ids) => supabase.from('signup_events').select('session_id').eq('step', 'complete').in('session_id', ids),
+      Array.from(sessionSet),
+    )
 
     if (completedError) {
       console.error('[recover-abandoned] completed fetch error:', completedError)
       return NextResponse.json({ error: 'Failed to query completed sessions' }, { status: 500 })
     }
 
-    const completedSessions = new Set(completed?.map((r) => r.session_id) ?? [])
+    const completedSessions = new Set(completed.map((r) => r.session_id))
     const abandonedSessions = Array.from(sessionSet).filter((s) => !completedSessions.has(s))
 
     if (abandonedSessions.length === 0) {
@@ -82,12 +116,17 @@ export async function GET(request: NextRequest) {
     }
 
     // Check which abandoned sessions already have a recovery entry
-    const { data: existingRecoveries } = await supabase
-      .from('abandoned_registrations')
-      .select('session_id')
-      .in('session_id', abandonedSessions)
+    const { data: existingRecoveries, error: existingError } = await selectIn<{ session_id: string }>(
+      (ids) => supabase.from('abandoned_registrations').select('session_id').in('session_id', ids),
+      abandonedSessions,
+    )
+    if (existingError) {
+      // Without this list every abandoned session would be re-inserted as new.
+      console.error('[recover-abandoned] existing recoveries fetch error:', existingError)
+      return NextResponse.json({ error: 'Failed to query existing recoveries' }, { status: 500 })
+    }
 
-    const alreadyTracked = new Set(existingRecoveries?.map((r) => r.session_id) ?? [])
+    const alreadyTracked = new Set(existingRecoveries.map((r) => r.session_id))
     const newAbandoned = abandonedSessions.filter((s) => !alreadyTracked.has(s))
 
     if (newAbandoned.length === 0) {
@@ -95,11 +134,16 @@ export async function GET(request: NextRequest) {
     }
 
     // Get last event info for each abandoned session (to extract email if available)
-    const { data: lastEvents } = await supabase
-      .from('signup_events')
-      .select('session_id, step, metadata')
-      .in('session_id', newAbandoned)
-      .order('created_at', { ascending: false })
+    // Chunks are disjoint by session, so per-session newest-first order holds.
+    const { data: lastEvents, error: lastEventsError } = await selectIn<{ session_id: string; step: string; metadata: unknown }>(
+      (ids) => supabase.from('signup_events').select('session_id, step, metadata')
+        .in('session_id', ids).order('created_at', { ascending: false }),
+      newAbandoned,
+    )
+    if (lastEventsError) {
+      console.error('[recover-abandoned] last events fetch error:', lastEventsError)
+      return NextResponse.json({ error: 'Failed to query session events' }, { status: 500 })
+    }
 
     // Build recovery records grouped by session. last_step = the most recent
     // event, but the email comes from the most recent event that CARRIES one —
@@ -107,7 +151,7 @@ export async function GET(request: NextRequest) {
     // email and must not shadow the submit event's real address.
     const lastStepBySession = new Map<string, string>()
     const emailBySession = new Map<string, string>()
-    for (const event of lastEvents ?? []) {
+    for (const event of lastEvents) {
       if (!lastStepBySession.has(event.session_id)) lastStepBySession.set(event.session_id, event.step)
       if (!emailBySession.has(event.session_id)) {
         const meta = (event.metadata ?? {}) as Record<string, unknown>
